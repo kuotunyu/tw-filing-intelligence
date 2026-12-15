@@ -31,7 +31,7 @@ dependencies = [
 # Heavy GPU/model deps are kept out of the default install so that tests and
 # data work stay CPU-only and offline.
 models = [
-    "torch>=2.3",
+    "torch>=2.13",
     "transformers>=4.51",
     "sentence-transformers>=3.0",
     "accelerate>=0.30",
@@ -140,14 +140,13 @@ exclude_also = [
 # [tool.uv.sources] come from the PyTorch index, so this does not redirect the whole
 # dependency tree at a single-vendor mirror.
 #
-# cu128 rather than the newest: the driver here reports CUDA 13.1 and NVIDIA drivers are
-# backward compatible with older runtimes, so an older wheel is the safer choice. Pinning
-# it in the project rather than passing --index-url by hand is deliberate -- the point of
-# the lockfile is that the environment is reproducible from the repository.
+# The cu128 index stops at torch 2.11. Use the explicit cu130 index for the
+# patched models extra. The base install does not require CUDA. Historical
+# results retain the environment recorded with the original run.
 [[tool.uv.index]]
-name = "pytorch-cu128"
-url = "https://download.pytorch.org/whl/cu128"
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
 explicit = true
 
 [tool.uv.sources]
-torch = { index = "pytorch-cu128" }
+torch = { index = "pytorch-cu130" }
