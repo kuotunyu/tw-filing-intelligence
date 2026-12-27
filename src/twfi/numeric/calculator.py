@@ -142,13 +142,16 @@ def growth_rate(later: Operand, earlier: Operand) -> Computation:
     """Percentage change from ``earlier`` to ``later``.
 
     Raises:
-        UnitMismatchError: If the figures are not comparable, or the base is zero --
-            growth from nothing is undefined, not infinite.
+        UnitMismatchError: If the figures are not comparable or the base is nonpositive.
     """
     require_comparable((later, earlier))
     if earlier.value == 0:
         raise UnitMismatchError(
             f"{earlier.label}({earlier.item.period}) is zero; a growth rate from zero is undefined"
+        )
+    if earlier.value < 0:
+        raise UnitMismatchError(
+            f"{earlier.label}({earlier.item.period}) is negative. Use the absolute change."
         )
     change = (later.value - earlier.value) / earlier.value * Decimal(100)
     value = change.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)

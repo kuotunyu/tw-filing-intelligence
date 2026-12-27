@@ -65,19 +65,48 @@ _ACCOUNTS: dict[str, tuple[str, ...]] = {
     "營業收入": ("營業收入", "營收"),
     "營業成本": ("營業成本",),
     "本期淨利": ("本期淨利", "稅後淨利", "稅後純益"),
-    "流動資產": ("流動資產",),
-    "流動負債": ("流動負債",),
-    "非流動資產": ("非流動資產",),
-    "非流動負債": ("非流動負債",),
+    "流動資產": ("流動資產", "流動資產總計", "流動資產總額"),
+    "流動負債": ("流動負債", "流動負債總計", "流動負債總額"),
+    "非流動資產": ("非流動資產", "非流動資產總計", "非流動資產總額"),
+    "非流動負債": ("非流動負債", "非流動負債總計", "非流動負債總額"),
 }
+_ACCOUNT_BY_SPELLING = {
+    spelling: account for account, spellings in _ACCOUNTS.items() for spelling in spellings
+}
+# A single left-to-right scan consumes the whole name (非流動資產), leaving a later,
+# separately written 流動資產 available as an operand.
+_ACCOUNT = re.compile(
+    "|".join(re.escape(s) for s in sorted(_ACCOUNT_BY_SPELLING, key=len, reverse=True))
+)
+_ACCOUNT_NOTE = re.compile(
+    rf"[（(]\s*(?:即|又稱)?(?P<name>{_ACCOUNT.pattern})\s*(?:以合併(?:財務)?報表為準)?[）)]"
+)
 
-#: 「民國112年度」 / 「112年12月31日」 / 「FY2023」.
-_ROC_PERIOD = re.compile(r"(?:民國)?(?P<year>\d{2,3})\s*年")
-_FY_PERIOD = re.compile(r"FY(?P<year>\d{4})", re.IGNORECASE)
+# The templates use consolidated annual figures. Match the entire year token
+# so 「2023年」 cannot be parsed as ROC year 023.
+_PERIOD = re.compile(
+    r"(?<!\d)(?:FY\s*(?P<fy>\d{4})(?!\d)|(?P<year>\d{4})\s*年|"
+    r"(?:民國\s*)?(?P<roc>\d{2,3})\s*年)",
+    re.IGNORECASE,
+)
+_BASE_YEAR = re.compile(r"(?:較|比)\s*$")
+_OUT_OF_SCOPE = re.compile(
+    r"季|半年|[Qq][1-4]|[Hh][12]|月|個體|個別(?:財務)?報表|母公司單獨|歸屬於?母公司|部門"
+    r"|台塑(?:石)?化|\d{2,4}\s*[、至到~～]\s*\d{2,4}\s*年"
+)
+# Reject partial names, compound expressions and derived metrics.
+_UNSUPPORTED_PREFIX = re.compile(
+    r"(?:其他|待出售|每股|股價|加上?|減去?|扣除|與|及|或|和|[+＋−-])\s*[的之]?\s*$"
+)
+_UNSUPPORTED_SUFFIX = re.compile(
+    r"\s*(?:率|報酬率|[周週]轉率|比(?=是|為|多少|[？?]|$)|加上?|減(?!少)|扣除|[+＋−-])"
+)
 
 #: Phrasings that ask for one figure as a share of another, and for a change between periods.
-_RATIO = re.compile(r"佔|占|比率|比重|占比")
-_CHANGE = re.compile(r"成長|增減|變動|年增|較.*(?:增加|減少)")
+_RATIO = re.compile(r"佔|占|比率|比重|比例|百分比|除以|÷")
+_RATIO_LINK = re.compile(r"\s*(?:所?[佔占]|相?對於?|除以|[/／÷])\s*(?:同期)?\s*")
+_CHANGE = re.compile(r"成長|增減|變動|年增|增加|減少")
+_AMOUNT = re.compile(r"金額|差額|(?:多少|幾)\s*(?:億|百萬|萬|千)?元")
 
 #: A change can be asked for as a percentage or as an amount, and the two are different answers to
 #: the same shape of question. 「變動比例是多少」 wants 39.11; 「增加了多少」 wants 735,913. Reading
@@ -113,7 +142,9 @@ _PER_UNIT_GLOSS = re.compile(r"[（(]\s*每[^）)]{1,30}[）)]")
 #: 現金流量比率是多少？」 got 530,738,356, which is right about the part it addressed and wrong
 #: as an answer. Refusing hands the question to the generative path, which can at least attempt
 #: both halves.
-_MULTI_FIGURE = re.compile(r"分別|(?:是多少.*){2,}")
+_MULTI_FIGURE = re.compile(
+    r"分別|多少.*多少|(?:率|比例)[與及和]金額|金額[與及和](?:比率|比例|成長率)"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,6 +196,45 @@ class NumericAnswer:
         }
 
 
+def _annual_period(subject: str, *, change: bool) -> str | None:
+    """A second year is supported only as the explicit previous-year baseline."""
+    targets = []
+    bases = []
+    for match in _PERIOD.finditer(subject):
+        year = match["fy"] or match["year"]
+        number = int(year) if year else int(match["roc"]) + 1911
+        if _BASE_YEAR.search(subject[: match.start()]):
+            bases.append(number)
+        else:
+            targets.append(number)
+    if len(targets) != 1:
+        return None
+    if bases and (not change or bases != [targets[0] - 1]):
+        return None
+    return f"FY{targets[0]}"
+
+
+def _ratio_accounts(subject: str, matches: list[re.Match[str]]) -> tuple[str, str] | None:
+    """Recover the direction from the link between the two account mentions."""
+    if len(matches) != 2 or "或" in subject:
+        return None
+    first, second = matches
+    a = _ACCOUNT_BY_SPELLING[first.group()]
+    b = _ACCOUNT_BY_SPELLING[second.group()]
+    if a == b:
+        return None
+    between = subject[first.end() : second.start()]
+    if _RATIO_LINK.fullmatch(between):
+        return a, b
+    if re.fullmatch(r"\s*為分母[，,]?\s*", between):
+        return b, a
+    if re.fullmatch(r"\s*之?中[，,]?\s*", between) and re.match(
+        r"\s*所?[佔占](?:比|多少)", subject[second.end() :]
+    ):
+        return b, a
+    return None
+
+
 def parse_question(question: str) -> NumericQuestion | None:
     """Recover company, period and accounts from the question text, or ``None``.
 
@@ -172,45 +242,58 @@ def parse_question(question: str) -> NumericQuestion | None:
     figure that is precise, cited, and about the wrong line -- the worst available failure, since
     everything about it looks trustworthy.
     """
-    code = next((c for name, c in _COMPANY_BY_NAME.items() if name in question), None)
-    if code is None:
+    codes = {c for name, c in _COMPANY_BY_NAME.items() if name in question}
+    if len(codes) != 1:
         return None
-
-    fy = _FY_PERIOD.search(question)
-    if fy:
-        period = f"FY{fy.group('year')}"
-    else:
-        roc = _ROC_PERIOD.search(question)
-        if roc is None:
-            return None
-        period = f"FY{int(roc.group('year')) + 1911}"
+    (code,) = codes
 
     # Accounts are matched against the question with any per-unit gloss removed, so a name that
     # appears only as a rate's denominator does not become the subject. See _PER_UNIT_GLOSS.
-    subject = _PER_UNIT_GLOSS.sub("", question)
-
-    # Longest spelling first, so 非流動資產 is not matched as 流動資產.
-    found: list[tuple[int, str]] = []
-    for canonical, spellings in _ACCOUNTS.items():
-        for spelling in spellings:
-            position = subject.find(spelling)
-            if position >= 0:
-                found.append((position, canonical))
-                break
-    if not found:
+    subject = _PER_UNIT_GLOSS.sub("", question).replace("權益變動表", "")
+    if _OUT_OF_SCOPE.search(re.sub(r"12\s*月\s*31\s*日", "", subject)):
         return None
-    # Deduplicate, keeping the order they appear in the question: 「負債總計佔資產總計」 asks for
-    # the first as a share of the second, and reversing them inverts the ratio.
-    ordered = tuple(dict.fromkeys(name for _, name in sorted(found)))
+    change = bool(_CHANGE.search(subject))
+    period = _annual_period(subject, change=change)
+    if period is None or _MULTI_FIGURE.search(subject):
+        return None
 
-    if _RATIO.search(question) and len(ordered) >= 2:
+    # Ignore parenthetical aliases only if every named account also appears
+    # in the question itself. An unrelated third operand must remain visible.
+    bare = _ACCOUNT_NOTE.sub("", subject)
+    if bare != subject:
+        named = {_ACCOUNT_BY_SPELLING[m.group()] for m in _ACCOUNT.finditer(bare)}
+        if all(_ACCOUNT_BY_SPELLING[m["name"]] in named for m in _ACCOUNT_NOTE.finditer(subject)):
+            subject = bare
+    matches = list(_ACCOUNT.finditer(subject))
+    if not matches:
+        return None
+    for match in matches:
+        if _UNSUPPORTED_PREFIX.search(subject[: match.start()]) or _UNSUPPORTED_SUFFIX.match(
+            subject, match.end()
+        ):
+            return None
+    ordered = tuple(dict.fromkeys(_ACCOUNT_BY_SPELLING[m.group()] for m in matches))
+
+    # A slash directly following a named account can mean division. Do not
+    # interpret the slashes inside a date elsewhere in the question that way.
+    division = re.match(r"\s*[/／]", subject[matches[0].end() :])
+    if change:
+        # A change in one account (變動比例) still compares periods of that account.
+        if len(ordered) != 1 or division or re.search(r"[佔占÷]|除以", subject):
+            return None
+        percentage = _AS_PERCENTAGE.search(subject) and not _AMOUNT.search(subject)
+        kind = "growth" if percentage else "delta"
+    elif _RATIO.search(subject) or division:
+        # Only two explicitly linked operands establish a direction. A missing or
+        # ambiguous denominator must never fall through to a single-figure lookup.
+        ratio_accounts = _ratio_accounts(subject, matches)
+        if ratio_accounts is None:
+            return None
+        ordered = ratio_accounts
         kind = "ratio"
-    elif _MULTI_FIGURE.search(question):
-        # More figures wanted than one lookup returns. Refused rather than half-answered.
-        return None
-    elif _CHANGE.search(question):
-        kind = "growth" if _AS_PERCENTAGE.search(question) else "delta"
     else:
+        if len(ordered) != 1:
+            return None
         kind = "lookup"
     return NumericQuestion(company_code=code, period=period, accounts=ordered, kind=kind)
 
@@ -236,7 +319,10 @@ def answer_numerically(question: str, store: NumericStore) -> NumericAnswer:
             value=None,
             unit=None,
             period=None,
-            refusal="the question names no company, period and account this route recognises",
+            refusal=(
+                "the question names no company, period or account unambiguously, "
+                "or falls outside a single supported annual calculation"
+            ),
         )
 
     try:
@@ -266,6 +352,13 @@ def answer_numerically(question: str, store: NumericStore) -> NumericAnswer:
             ),
         )
     item = found.item
+    if not item.is_usable:
+        return NumericAnswer(
+            value=None,
+            unit=None,
+            period=parsed.period,
+            refusal=f"{parsed.account} requires a value and a uniform stated unit",
+        )
     return NumericAnswer(
         value=item.value,
         unit=item.unit,

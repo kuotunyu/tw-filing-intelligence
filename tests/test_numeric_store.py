@@ -324,6 +324,14 @@ def test_growth_from_zero_is_undefined_not_infinite() -> None:
         growth_rate(Operand("x", item(value="10")), Operand("x", item(value="0")))
 
 
+def test_negative_growth_base_requires_an_absolute_change() -> None:
+    earlier = Operand("本期淨利", item(period="FY2023", value="-100"))
+    later = Operand("本期淨利", item(period="FY2024", value="50"))
+    with pytest.raises(UnitMismatchError, match="negative"):
+        growth_rate(later, earlier)
+    assert difference(later, earlier).value == Decimal("150")
+
+
 def test_a_ratio_cancels_its_units() -> None:
     gross = Operand("營業毛利", item(account="營業毛利", value="1628157"))
     revenue = Operand("營業收入", item(value="2894308"))
